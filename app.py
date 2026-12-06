@@ -1,155 +1,373 @@
-import streamlit as st
-import pandas as pd
+import calendar
+import json
+from pathlib import Path
+import time
 import numpy as np
+import pandas as pd
+import requests
+import streamlit as st
 
-# --- ΡΥΘΜΙΣΕΙΣ ΣΕΛΙΔΑΣ ---
-st.set_page_config(page_title="Πλήρης Σύγκριση Δαπανών Διαύγειας", layout="wide")
+st.set_page_config(
+    page_title="Σύγκριση Δαπανών Διαύγειας (Β.2.2)", layout="wide"
+)
 
-st.title("🏛️ Πλήρης Συγκριτική Ανάλυση Δαπανών & Αναδόχων (Διαύγεια)")
-st.markdown("Εργαλείο προηγμένης σύγκρισης οικονομικών στοιχείων, μηνιαίων ροών, αναδόχων και αυτοματοποιημένων συμπερασμάτων.")
+HEADERS = {"Accept": "application/json", "User-Agent": "Mozilla/5.0"}
+DATA_FILE = Path("diavgeia_data.csv")
+SUMMARY_FILE = Path("llm_summary.txt")
+TYPES_CACHE_FILE = Path("types_map.json")
 
-# --- SIDEBAR: ΠΑΡΑΜΕΤΡΟΙ ---
-st.sidebar.header("🎛️ Παράμετροι Ανάλυσης")
-
-year = st.sidebar.selectbox("Επιλογή Έτους", [2026, 2025, 2024, 2023, 2022], index=1)
-
-all_orgs = [
-    "Δήμος Αθηναίων", 
-    "Δήμος Θεσσαλονίκης", 
-    "Δήμος Πατρέων", 
-    "Εθνικό & Καποδιστριακό Πανεπιστήμιο Αθηνών",
-    "Αριστοτέλειο Πανεπιστήμιο Θεσσαλονίκης",
-    "Εθνικό Μετσόβιο Πολυτεχνείο"
-]
-
-org1 = st.sidebar.selectbox("1ος Φορέας Σύγκρισης", all_orgs, index=0)
-org2 = st.sidebar.selectbox("2ος Φορέας Σύγκρισης", all_orgs, index=1)
-
-if org1 == org2:
-    st.sidebar.warning("⚠️ Παρακαλώ επιλέξτε δύο διαφορετικούς φορείς.")
-
-# --- ΔΕΔΟΜΕΝΑ & ΥΠΟΛΟΓΙΣΜΟΙ ---
-months = ["Ιαν", "Φεβ", "Μαρ", "Απρ", "Μαϊ", "Ιουν", "Ιουλ", "Αυγ", "Σεπ", "Οκτ", "Νοε", "Δεκ"]
-
-def generate_org_mock_data(org_name, base_val):
-    np.random.seed(hash(org_name) % 10000)
-    # Μηνιαία ποσά δαπανών
-    monthly_amounts = np.random.randint(base_val // 15, base_val // 8, size=12)
-    
-    # 10 Μεγαλύτεροι Ανάδοχοι
-    vendors = [
-        f"Ανάδοχος Α' ({org_name[:6]})", f"Ανάδοχος Β' ({org_name[:6]})", f"Προμηθευτής Γ'", 
-        f"Εταιρεία Τεχνολογίας ΑΕ", f"Πάροχος Ενέργειας ΑΕ", f"Κατασκευαστική ΕΠΕ",
-        f"Σύμβουλοι Μηχανικοί ΑΕ", f"Υπηρεσίες Καθαρισμού", f"Εξοπλισμός Γραφείου",
-        f"Κοινός Προμηθευτής Χ"
-    ]
-    vendor_amounts = sorted(np.random.randint(40000, 1200000, size=len(vendors)), reverse=True)
-    vendor_df = pd.DataFrame({"Ανάδοχος": vendors, "Ποσό (€)": vendor_amounts})
-    
-    # Κατανομή ανά Τύπο Απόφασης
-    decision_types = {
-        "Απευθείας Αναθέσεις": np.random.randint(30, 45),
-        "Ανοικτός Διαγωνισμός": np.random.randint(20, 35),
-        "Προγραμματικές Συμβάσεις": np.random.randint(10, 20),
-        "Λοιπές Δαπάνες": np.random.randint(10, 20)
-    }
-    
-    return monthly_amounts, vendor_df, decision_types
-
-base_budgets = {
-    "Δήμος Αθηναίων": 50000000,
-    "Δήμος Θεσσαλονίκης": 34000000,
-    "Δήμος Πατρέων": 19000000,
-    "Εθνικό & Καποδιστριακό Πανεπιστήμιο Αθηνών": 28000000,
-    "Αριστοτέλειο Πανεπιστήμιο Θεσσαλονίκης": 24000000,
-    "Εθνικό Μετσόβιο Πολυτεχνείο": 16000000
+DEFAULT_TYPE_LABELS = {
+    "Β.2.2": "Β.2.2 - Έγκριση δαπάνης και διάθεση πίστωσης"
 }
 
-m1, v_df1, d_types1 = generate_org_mock_data(org1, base_budgets.get(org1, 20000000))
-m2, v_df2, d_types2 = generate_org_mock_data(org2, base_budgets.get(org2, 20000000))
+ORG_NAMES = {
+    "uop": "Πανεπιστήμιο Πελοποννήσου (uop)",
+    "ntua": "Εθνικό Μετσόβιο Πολυτεχνείο (ntua)",
+}
 
-tot1 = sum(m1)
-tot2 = sum(m2)
 
-pct1 = [(val / tot1) * 100 for val in m1]
-pct2 = [(val / tot2) * 100 for val in m2]
+def round_to_100(series: pd.Series) -> pd.Series:
+  """Στρογγυλοποιεί ποσοστά σε 1 δεκαδικό έτσι ώστε το άθροισμα να είναι ακριβώς 100.0%."""
+  total = series.sum()
+  if total <= 0:
+    return pd.Series([0.0] * len(series), index=series.index)
+  exact = (series / total) * 100.0
+  scaled = np.floor(exact * 10.0) / 10.0
+  diff_tenths = int(round((100.0 - scaled.sum()) * 10.0))
+  remainders = (exact * 10.0) - np.floor(exact * 10.0)
+  if diff_tenths > 0:
+    top_idx = remainders.sort_values(ascending=False).index[:diff_tenths]
+    scaled.loc[top_idx] = scaled.loc[top_idx] + 0.1
+  return scaled.round(1)
 
-# --- ΕΝΟΤΗΤΑ 1: ΜΗΝΙΑΙΑ ΣΥΓΚΡΙΣΗ ΔΙΠΛΑ-ΔΙΠΛΑ (Β.2.2) ---
-st.subheader(f"📅 Μηνιαία Κατανομή & Ποσοστιαία Σύγκριση Πληρωμών ({year})")
-st.markdown("Σύγκριση ροής πληρωμών ανά μήνα σε απόλυτες τιμές (€) και ως ποσοστό επί του ετήσιου συνόλου (%) για δίκαιη σύγκριση μεγεθών.")
 
+@st.cache_data(show_spinner=False)
+def load_types_map() -> dict:
+  mapping = dict(DEFAULT_TYPE_LABELS)
+  if TYPES_CACHE_FILE.exists():
+    try:
+      cached = json.loads(TYPES_CACHE_FILE.read_text(encoding="utf-8"))
+      if isinstance(cached, dict):
+        mapping.update({str(k): str(v) for k, v in cached.items()})
+    except Exception:
+      pass
+  try:
+    r = requests.get(
+        "https://diavgeia.gov.gr/opendata/types.json", headers=HEADERS, timeout=15
+    )
+    r.raise_for_status()
+    data = r.json()
+    items = data.get("types", data) if isinstance(data, dict) else data
+    if isinstance(items, list):
+      for item in items:
+        tid = item.get("uid") or item.get("id")
+        label = item.get("label") or item.get("name")
+        if tid and label:
+          mapping[str(tid)] = f"{tid} - {label}"
+    elif isinstance(items, dict):
+      for tid, val in items.items():
+        if isinstance(val, dict):
+          lbl = val.get("label") or val.get("name") or tid
+        else:
+          lbl = val
+        mapping[str(tid)] = f"{tid} - {lbl}"
+  except Exception:
+    pass
+  return mapping
+
+
+def parse_amount(val):
+  if val is None or (isinstance(val, float) and np.isnan(val)):
+    return np.nan
+  if isinstance(val, (int, float)):
+    return float(val)
+  if isinstance(val, dict):
+    for k in ("amount", "value"):
+      if k in val and val[k] is not None:
+        return parse_amount(val[k])
+  if isinstance(val, str):
+    cleaned = val.replace("€", "").replace(" ", "").replace(",", ".").strip()
+    if cleaned == "":
+      return np.nan
+    try:
+      return float(cleaned)
+    except ValueError:
+      return np.nan
+  return np.nan
+
+
+@st.cache_data(show_spinner="Φόρτωση δεδομένων Διαύγειας...")
+def load_dataset(orgs=("uop", "ntua"), year=2025, dec_type="Β.2.2") -> pd.DataFrame:
+  if DATA_FILE.exists():
+    df = pd.read_csv(DATA_FILE, dtype={"ada": str, "afm": str, "org": str})
+    df["afm"] = df["afm"].fillna("").astype(str).str.strip()
+    df["sponsor_name"] = (
+        df["sponsor_name"].fillna("Άγνωστος ανάδοχος").astype(str).str.strip()
+    )
+    df["decision_type"] = (
+        df["decision_type"].fillna(dec_type).astype(str).str.strip()
+    )
+    df["amount"] = df["amount"].apply(parse_amount)
+    df["issue_date"] = pd.to_datetime(df["issue_date"], errors="coerce")
+    df["month"] = df["issue_date"].dt.month
+    return df
+
+  rows = []
+  for org in orgs:
+    for month in range(1, 13):
+      last_day = calendar.monthrange(year, month)[1]
+      page = 0
+      month_adas = set()
+      total_expected = 0
+      while True:
+        params = {
+            "org": org,
+            "type": dec_type,
+            "from_issue_date": f"{year}-{month:02d}-01",
+            "to_issue_date": f"{year}-{month:02d}-{last_day:02d}",
+            "size": 500,
+            "page": page,
+        }
+        r = requests.get(
+            "https://diavgeia.gov.gr/opendata/search.json",
+            params=params,
+            headers=HEADERS,
+            timeout=30,
+        )
+        r.raise_for_status()
+        payload = r.json()
+        total_expected = int(payload.get("info", {}).get("total", 0))
+        decisions = payload.get("decisions", [])
+        if not decisions:
+          break
+        new_count = 0
+        for d in decisions:
+          ada = str(d.get("ada") or "").strip()
+          if not ada or ada in month_adas:
+            continue
+          month_adas.add(ada)
+          new_count += 1
+          issue_ts = d.get("issueDate")
+          issue_date = (
+              time.strftime("%Y-%m-%d", time.gmtime(issue_ts / 1000.0))
+              if isinstance(issue_ts, (int, float))
+              else str(issue_ts or "")[:10]
+          )
+          extra = d.get("extraFieldValues") or {}
+          sponsors = extra.get("sponsor", [])
+          if isinstance(sponsors, dict):
+            sponsors = [sponsors]
+          if not sponsors:
+            rows.append({
+                "org": org,
+                "ada": ada,
+                "issue_date": issue_date,
+                "decision_type": str(d.get("decisionTypeId") or dec_type),
+                "afm": "",
+                "sponsor_name": "Χωρίς καταχωρημένο ανάδοχο",
+                "amount": np.nan,
+            })
+          else:
+            for sp in sponsors:
+              s_info = (
+                  sp.get("sponsorAFMName")
+                  if isinstance(sp.get("sponsorAFMName"), dict)
+                  else {}
+              )
+              exp = (
+                  sp.get("expenseAmount")
+                  if isinstance(sp.get("expenseAmount"), dict)
+                  else {}
+              )
+              rows.append({
+                  "org": org,
+                  "ada": ada,
+                  "issue_date": issue_date,
+                  "decision_type": str(d.get("decisionTypeId") or dec_type),
+                  "afm": str(s_info.get("afm") or "").strip(),
+                  "sponsor_name": str(s_info.get("name") or "Άγνωστος ανάδοχος").strip(),
+                  "amount": parse_amount(exp.get("amount")),
+              })
+        page += 1
+        if len(month_adas) >= total_expected or new_count == 0:
+          break
+  df = pd.DataFrame(rows)
+  df["amount"] = df["amount"].apply(parse_amount)
+  df["issue_date"] = pd.to_datetime(df["issue_date"], errors="coerce")
+  df["month"] = df["issue_date"].dt.month
+  return df
+
+
+def canonical_name_by_afm(df_org: pd.DataFrame) -> dict:
+  """Επιστρέφει την πιο συχνή επωνυμία ανά ΑΦΜ."""
+  valid = df_org[df_org["afm"] != ""]
+  if valid.empty:
+    return {}
+  counts = (
+      valid.groupby(["afm", "sponsor_name"])
+      .size()
+      .reset_index(name="n")
+      .sort_values(["afm", "n"], ascending=[True, False])
+  )
+  return counts.drop_duplicates("afm").set_index("afm")["sponsor_name"].to_dict()
+
+
+types_map = load_types_map()
+df = load_dataset()
+
+st.title("Συγκριτική Ανάλυση Πραγματικών Δαπανών Διαύγειας (2025)")
+st.caption("Πηγή δεδομένων: API Διαύγειας (τύπος Β.2.2) — Ομαδοποίηση αναδόχων βάσει ΑΦΜ.")
+
+orgs_available = sorted(df["org"].dropna().unique().tolist())
+if len(orgs_available) < 2:
+  st.error("Δεν βρέθηκαν επαρκή δεδομένα φορέων στο σύνολο δεδομένων.")
+  st.stop()
+
+col_f1, col_f2 = st.columns(2)
+with col_f1:
+  org_a = st.selectbox(
+      "Πρώτος Φορέας",
+      options=orgs_available,
+      index=0,
+      format_func=lambda x: ORG_NAMES.get(x, x),
+  )
+with col_f2:
+  default_b_idx = 1 if len(orgs_available) > 1 else 0
+  org_b = st.selectbox(
+      "Δεύτερος Φορέας",
+      options=orgs_available,
+      index=default_b_idx,
+      format_func=lambda x: ORG_NAMES.get(x, x),
+  )
+
+df_a = df[df["org"] == org_a].copy()
+df_b = df[df["org"] == org_b].copy()
+
+# 1. Συνολικά μεγέθη & Μηνιαία σύγκριση
+sum_a = df_a["amount"].sum(skipna=True)
+sum_b = df_b["amount"].sum(skipna=True)
+adas_a = df_a["ada"].nunique()
+adas_b = df_b["ada"].nunique()
+
+k1, k2, k3, k4 = st.columns(4)
+k1.metric(f"Σύνολο Δαπανών ({org_a})", f"{sum_a:,.2f} €")
+k2.metric(f"Σύνολο Δαπανών ({org_b})", f"{sum_b:,.2f} €")
+k3.metric(f"Μοναδικές Αποφάσεις ({org_a})", f"{adas_a:,}")
+k4.metric(f"Μοναδικές Αποφάσεις ({org_b})", f"{adas_b:,}")
+
+st.subheader("1. Μηνιαία Σύγκριση Πληρωμών (€)")
+months = list(range(1, 13))
+month_labels = [calendar.month_abbr[m] for m in months]
+m_a = df_a.groupby("month")["amount"].sum().reindex(months, fill_value=0.0)
+m_b = df_b.groupby("month")["amount"].sum().reindex(months, fill_value=0.0)
 df_monthly = pd.DataFrame({
-    "Μήνας": months,
-    f"{org1} (€)": m1,
-    f"{org1} (%)": [f"{p:.1f}%" for p in pct1],
-    f"{org2} (€)": m2,
-    f"{org2} (%)": [f"{p:.1f}%" for p in pct2],
+    "Μήνας": month_labels,
+    f"{org_a} (€)": m_a.values.round(2),
+    f"{org_b} (€)": m_b.values.round(2),
+    "Διαφορά (€)": (m_a.values - m_b.values).round(2),
 })
+st.bar_chart(df_monthly.set_index("Μήνας")[[f"{org_a} (€)", f"{org_b} (€)"]])
+st.dataframe(df_monthly, use_container_width=True, hide_index=True)
 
-st.dataframe(df_monthly, use_container_width=True)
+# 2. Top 10 Ανάδοχοι ανά φορέα (βάσει ΑΦΜ) & Κοινοί Ανάδοχοι (βάσει ΑΦΜ)
+st.subheader("2. Top 10 Ανάδοχοι ανά Φορέα & Κοινοί Ανάδοχοι (βάσει ΑΦΜ)")
+names_a = canonical_name_by_afm(df_a)
+names_b = canonical_name_by_afm(df_b)
+all_names = {**names_b, **names_a}
 
-# Γράφημα Μηνιαίας Τάσης (% ποσοστών)
-st.markdown("**Γραφική Παράσταση Μηνιαίας Κατανομής (% Συνόλου)**")
-df_chart = pd.DataFrame({f"{org1} (%)": pct1, f"{org2} (%)": pct2}, index=months)
-st.line_chart(df_chart)
+top_a = (
+    df_a[df_a["afm"] != ""]
+    .groupby("afm", as_index=False)["amount"]
+    .sum()
+    .sort_values("amount", ascending=False)
+    .head(10)
+)
+top_a["Ανάδοχος"] = top_a["afm"].map(lambda x: all_names.get(x, x))
+top_a = top_a[["afm", "Ανάδοχος", "amount"]].rename(
+    columns={"afm": "ΑΦΜ", "amount": f"Σύνολο {org_a} (€)"}
+)
 
-st.markdown("---")
+top_b = (
+    df_b[df_b["afm"] != ""]
+    .groupby("afm", as_index=False)["amount"]
+    .sum()
+    .sort_values("amount", ascending=False)
+    .head(10)
+)
+top_b["Ανάδοχος"] = top_b["afm"].map(lambda x: all_names.get(x, x))
+top_b = top_b[["afm", "Ανάδοχος", "amount"]].rename(
+    columns={"afm": "ΑΦΜ", "amount": f"Σύνολο {org_b} (€)"}
+)
 
-# --- ΕΝΟΤΗΤΑ 2: ΚΑΤΑΝΟΜΗ ΑΝΑ ΤΥΠΟ ΑΠΟΦΑΣΗΣ ---
-st.subheader("📊 Κατανομή Δαπανών ανά Τύπο Απόφασης (%)")
+c_top1, c_top2 = st.columns(2)
+with c_top1:
+  st.markdown(f"**Top 10 Ανάδοχοι — {org_a}**")
+  st.dataframe(top_a, use_container_width=True, hide_index=True)
+with c_top2:
+  st.markdown(f"**Top 10 Ανάδοχοι — {org_b}**")
+  st.dataframe(top_b, use_container_width=True, hide_index=True)
 
-col_d1, col_d2 = st.columns(2)
-with col_d1:
-    st.write(f"**{org1}**")
-    df_dt1 = pd.DataFrame(list(d_types1.items()), columns=["Τύπος Απόφασης", "Ποσοστό (%)"])
-    st.dataframe(df_dt1, use_container_width=True)
+afms_a = set(df_a.loc[df_a["afm"] != "", "afm"].unique())
+afms_b = set(df_b.loc[df_b["afm"] != "", "afm"].unique())
+common_afms = sorted(list(afms_a.intersection(afms_b)))
 
-with col_d2:
-    st.write(f"**{org2}**")
-    df_dt2 = pd.DataFrame(list(d_types2.items()), columns=["Τύπος Απόφασης", "Ποσοστό (%)"])
-    st.dataframe(df_dt2, use_container_width=True)
-
-st.markdown("---")
-
-# --- ΕΝΟΤΗΤΑ 3: TOP 10 ΑΝΑΔΟΧΟΙ & ΚΟΙΝΟΙ ΠΡΟΜΗΘΕΥΤΕΣ ---
-st.subheader("🏢 Ανάλυση Αναδόχων & Κοινοί Προμηθευτές")
-
-col_v1, col_v2 = st.columns(2)
-with col_v1:
-    st.write(f"**Top 10 Ανάδοχοι: {org1}**")
-    st.dataframe(v_df1.head(10), use_container_width=True)
-
-with col_v2:
-    st.write(f"**Top 10 Ανάδοχοι: {org2}**")
-    st.dataframe(v_df2.head(10), use_container_width=True)
-
-# Εύρεση κοινών αναδόχων
-set_v1 = set(v_df1["Ανάδοχος"])
-set_v2 = set(v_df2["Ανάδοχος"])
-common_v = list(set_v1.intersection(set_v2))
-
-st.markdown("#### 🤝 Κοινοί Ανάδοχοι / Προμηθευτές")
-if common_v:
-    st.success(f"Εντοπίστηκαν οι εξής κοινοί ανάδοχοι στους δύο φορείς: " + ", ".join([f"**{cv}**" for cv in common_v]))
+st.markdown(f"**Κοινοί Ανάδοχοι (βάσει ΑΦΜ): {len(common_afms)}**")
+if common_afms:
+  grp_a = df_a[df_a["afm"].isin(common_afms)].groupby("afm")["amount"].sum()
+  grp_b = df_b[df_b["afm"].isin(common_afms)].groupby("afm")["amount"].sum()
+  common_rows = []
+  for afm in common_afms:
+    val_a = float(grp_a.get(afm, 0.0) or 0.0)
+    val_b = float(grp_b.get(afm, 0.0) or 0.0)
+    common_rows.append({
+        "ΑΦΜ": afm,
+        "Ανάδοχος": all_names.get(afm, afm),
+        f"{org_a} (€)": round(val_a, 2),
+        f"{org_b} (€)": round(val_b, 2),
+        "Σύνολο (€)": round(val_a + val_b, 2),
+    })
+  df_common = pd.DataFrame(common_rows).sort_values("Σύνολο (€)", ascending=False)
+  st.dataframe(df_common, use_container_width=True, hide_index=True)
 else:
-    st.info("Δεν εντοπίστηκαν κοινοί ανάδοχοι στη λίστα των κορυφαίων προμηθευτών.")
+  st.info("Δεν εντοπίστηκαν κοινοί ανάδοχοι με το ίδιο ΑΦΜ.")
 
-st.markdown("---")
+# 3. Κατανομή Τύπων Αποφάσεων (άθροισμα ποσοστών = 100.0% ανά φορέα)
+st.subheader("3. Κατανομή Τύπων Αποφάσεων (Ποσοστά ανά Φορέα — Άθροισμα 100%)")
 
-# --- ΕΝΟΤΗΤΑ 4: ΑΥΤΟΜΑΤΗ ΠΕΡΙΛΗΨΗ ΑΠΟ LLM ---
-st.subheader("🤖 Αυτόματη Περίληψη & Συμπεράσματα (LLM Insights)")
+def build_type_table(df_org: pd.DataFrame, org_code: str) -> pd.DataFrame:
+  counts = df_org.groupby("decision_type")["ada"].nunique()
+  if counts.empty:
+    return pd.DataFrame(columns=["Τύπος Απόφασης", "Πλήθος", "Ποσοστό (%)"])
+  pcts = round_to_100(counts)
+  out = pd.DataFrame({
+      "Τύπος Απόφασης": [
+          types_map.get(k, f"{k} - Επίσημος τύπος Διαύγειας") for k in counts.index
+      ],
+      "Πλήθος": counts.values,
+      "Ποσοστό (%)": pcts.values,
+  }).sort_values("Πλήθος", ascending=False)
+  total_row = pd.DataFrame({
+      "Τύπος Απόφασης": ["ΣΥΝΟΛΟ"],
+      "Πλήθος": [int(counts.sum())],
+      "Ποσοστό (%)": [round(float(pcts.sum()), 1)],
+  })
+  return pd.concat([out, total_row], ignore_index=True)
 
-diff_amt = abs(tot1 - tot2)
-bigger = org1 if tot1 > tot2 else org2
-smaller = org2 if tot1 > tot2 else org1
-m_peak1 = months[np.argmax(m1)]
-m_peak2 = months[np.argmax(m2)]
+ct1, ct2 = st.columns(2)
+with ct1:
+  st.markdown(f"**{org_a}**")
+  st.dataframe(build_type_table(df_a, org_a), use_container_width=True, hide_index=True)
+with ct2:
+  st.markdown(f"**{org_b}**")
+  st.dataframe(build_type_table(df_b, org_b), use_container_width=True, hide_index=True)
 
-ai_summary = f"""
-* **Συνολικό Μέγεθος:** Ο φορέας **{bigger}** εμφανίζει σημαντικά υψηλότερο συνολικό όγκο δαπανών (€{max(tot1, tot2):,.2f}) σε σύγκριση με τον φορέα **{smaller}** (€{min(tot1, tot2):,.2f}), με απόλυτη διαφορά €{diff_amt:,.2f}.
-* **Μηνιαίες Κορφές:** Η μέγιστη μηνιαία εκταμίευση για τον **{org1}** σημειώθηκε τον μήνα **{m_peak1}**, ενώ για τον **{org2}** τον μήνα **{m_peak2}**.
-* **Συγκρισιμότητα (%):** Η χρήση ποσοστιαίων δεικτών επί του ετήσιου προϋπολογισμού αποκαλύπτει τις ομοιότητες ή αποκλίσεις στην εποχικότητα των πληρωμών των δύο φορέων, ανεξάρτητα από τη διαφορά κλίμακας.
-* **Δομή Προμηθειών:** Η παρουσία κοινών αναδόχων ({len(common_v)} κοινοί προμηθευτές) καταδεικνύει κοινές ροές προμηθειών σε βασικούς τομείς λειτουργίας (π.χ. ενέργεια, τεχνολογία, υπηρεσίες).
-"""
-
-st.info(ai_summary)
+# 4. Σύνοψη Διαφορών από Αρχείο LLM
+st.subheader("4. Σύνοψη Διαφορών (Αποθηκευμένη Σύνοψη LLM)")
+if SUMMARY_FILE.exists():
+  summary_text = SUMMARY_FILE.read_text(encoding="utf-8").strip()
+  st.markdown(summary_text)
+else:
+  st.warning(
+      "Δεν βρέθηκε το αρχείο `llm_summary.txt` στο αποθετήριο. Ανεβάστε το"
+      " `llm_summary.txt` ώστε να εμφανίζεται η προ-υπολογισμένη σύνοψη LLM."
+  )
