@@ -12,7 +12,7 @@ st.set_page_config(
 )
 
 HEADERS = {"Accept": "application/json", "User-Agent": "Mozilla/5.0"}
-DATA_FILE = Path("diavgeia_data.csv")
+DATA_FILE = Path("diavgeia_data.csv.zip")
 SUMMARY_FILE = Path("llm_summary.txt")
 TYPES_CACHE_FILE = Path("types_map.json")
 
