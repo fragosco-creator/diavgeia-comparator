@@ -1,0 +1,3 @@
+metric,score,source
+Metric 1,"20/20 amounts, 20/20 sponsors",metric1_sample_20.csv
+Metric 2,5/5,metric2_eval.csv
