@@ -267,7 +267,7 @@ df_monthly = pd.DataFrame({
     "Διαφορά (€)": (m_a.values - m_b.values).round(2),
 })
 st.bar_chart(df_monthly.set_index("Μήνας")[[f"{org_a} (€)", f"{org_b} (€)"]])
-st.dataframe(df_monthly, use_container_width=True, hide_index=True)
+st.dataframe(df_monthly, width="stretch", hide_index=True)
 
 # 2. Top 10 Ανάδοχοι ανά φορέα (βάσει ΑΦΜ) & Κοινοί Ανάδοχοι (βάσει ΑΦΜ)
 st.subheader("2. Top 10 Ανάδοχοι ανά Φορέα & Κοινοί Ανάδοχοι (βάσει ΑΦΜ)")
@@ -302,10 +302,10 @@ top_b = top_b[["afm", "Ανάδοχος", "amount"]].rename(
 c_top1, c_top2 = st.columns(2)
 with c_top1:
   st.markdown(f"**Top 10 Ανάδοχοι — {org_a}**")
-  st.dataframe(top_a, use_container_width=True, hide_index=True)
+  st.dataframe(top_a, width="stretch", hide_index=True)
 with c_top2:
   st.markdown(f"**Top 10 Ανάδοχοι — {org_b}**")
-  st.dataframe(top_b, use_container_width=True, hide_index=True)
+  st.dataframe(top_b, width="stretch", hide_index=True)
 
 afms_a = set(df_a.loc[df_a["afm"] != "", "afm"].unique())
 afms_b = set(df_b.loc[df_b["afm"] != "", "afm"].unique())
@@ -327,7 +327,7 @@ if common_afms:
         "Σύνολο (€)": round(val_a + val_b, 2),
     })
   df_common = pd.DataFrame(common_rows).sort_values("Σύνολο (€)", ascending=False)
-  st.dataframe(df_common, use_container_width=True, hide_index=True)
+  st.dataframe(df_common, width="stretch", hide_index=True)
 else:
   st.info("Δεν εντοπίστηκαν κοινοί ανάδοχοι με το ίδιο ΑΦΜ.")
 
@@ -356,10 +356,10 @@ def build_type_table(df_org: pd.DataFrame, org_code: str) -> pd.DataFrame:
 ct1, ct2 = st.columns(2)
 with ct1:
   st.markdown(f"**{org_a}**")
-  st.dataframe(build_type_table(df_a, org_a), use_container_width=True, hide_index=True)
+  st.dataframe(build_type_table(df_a, org_a), width="stretch", hide_index=True)
 with ct2:
   st.markdown(f"**{org_b}**")
-  st.dataframe(build_type_table(df_b, org_b), use_container_width=True, hide_index=True)
+  st.dataframe(build_type_table(df_b, org_b), width="stretch", hide_index=True)
 
 # 4. Σύνοψη Διαφορών από Αρχείο LLM
 st.subheader("4. Σύνοψη Διαφορών (Αποθηκευμένη Σύνοψη LLM)")
